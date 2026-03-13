@@ -1,0 +1,512 @@
+# =============================================================================
+# GitLab CI/CD Pipeline Configuration
+# =============================================================================
+#
+# This pipeline implements the following workflow:
+# - feature/* branches: Build + Test + Scan
+# - stage branch: Build + Test + Scan + Auto Deploy to Staging
+# - main branch: Build + Test + Scan + Tag + Release Notes + Manual Deploy to Prod
+#
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Global Configuration
+# -----------------------------------------------------------------------------
+
+stages:
+  - validate        # Commit lint, pre-checks
+  - build           # Compile all services
+  - test            # Unit + Integration tests
+  - scan            # SAST, DAST, Deps, Secrets
+  - deploy-stage    # Auto deploy to staging
+  - release         # Tag + Release notes (main only)
+  - deploy-prod     # Manual deploy to production
+
+variables:
+  # Docker configuration
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+
+  # Service images (customize per project)
+  SPRING_IMAGE: $CI_REGISTRY_IMAGE/spring-api
+  FASTAPI_IMAGE: $CI_REGISTRY_IMAGE/fastapi-service
+  NEXTJS_IMAGE: $CI_REGISTRY_IMAGE/nextjs-app
+
+  # Environments
+  STAGE_URL: https://stage.yourcompany.com
+  PROD_URL: https://yourcompany.com
+
+# Cache dependencies between jobs
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - .m2/repository/           # Maven (Spring)
+    - .npm/                     # NPM (Next.js)
+    - .pip-cache/               # Pip (FastAPI)
+    - node_modules/
+
+# Default image and services
+default:
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+
+# -----------------------------------------------------------------------------
+# Templates (Reusable Job Configurations)
+# -----------------------------------------------------------------------------
+
+# Template for feature branch jobs
+.feature-rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^feature\// || $CI_COMMIT_BRANCH =~ /^bugfix\// || $CI_COMMIT_BRANCH =~ /^hotfix\//
+    - if: $CI_MERGE_REQUEST_IID
+
+# Template for stage branch jobs
+.stage-rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "stage"
+
+# Template for main branch jobs
+.main-rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+# Template for any protected branch
+.protected-rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# =============================================================================
+# STAGE 1: VALIDATE
+# =============================================================================
+
+# Validate conventional commit messages on MRs
+validate-commits:
+  stage: validate
+  image: node:20-alpine
+  script:
+    - npm install -g @commitlint/cli @commitlint/config-conventional
+    - echo "module.exports = {extends: ['@commitlint/config-conventional']}" > commitlint.config.js
+    - |
+      if [ "$CI_MERGE_REQUEST_IID" ]; then
+        echo "Validating commits from $CI_MERGE_REQUEST_DIFF_BASE_SHA to HEAD"
+        git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+        npx commitlint --from $CI_MERGE_REQUEST_DIFF_BASE_SHA --to HEAD --verbose
+      fi
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+  allow_failure: false
+
+# =============================================================================
+# STAGE 2: BUILD
+# =============================================================================
+
+# Build Spring Boot API
+build-spring:
+  stage: build
+  image: maven:3.9-eclipse-temurin-21
+  script:
+    - cd services/spring-api
+    - mvn clean package -DskipTests -B
+    - mvn dependency:copy-dependencies
+  artifacts:
+    paths:
+      - services/spring-api/target/*.jar
+    expire_in: 1 hour
+  cache:
+    key: spring-${CI_COMMIT_REF_SLUG}
+    paths:
+      - .m2/repository/
+  rules:
+    - changes:
+        - services/spring-api/**/*
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Build FastAPI Service
+build-fastapi:
+  stage: build
+  image: python:3.12-slim
+  script:
+    - cd services/fastapi
+    - pip install --cache-dir=.pip-cache -r requirements.txt
+    - pip install build
+    - python -m build
+  artifacts:
+    paths:
+      - services/fastapi/dist/
+    expire_in: 1 hour
+  cache:
+    key: fastapi-${CI_COMMIT_REF_SLUG}
+    paths:
+      - .pip-cache/
+  rules:
+    - changes:
+        - services/fastapi/**/*
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Build Next.js Frontend
+build-nextjs:
+  stage: build
+  image: node:20-alpine
+  script:
+    - cd frontend/nextjs
+    - npm ci --cache .npm
+    - npm run build
+    - npm run lint
+  artifacts:
+    paths:
+      - frontend/nextjs/.next/
+      - frontend/nextjs/out/
+    expire_in: 1 hour
+  cache:
+    key: nextjs-${CI_COMMIT_REF_SLUG}
+    paths:
+      - .npm/
+      - frontend/nextjs/node_modules/
+  rules:
+    - changes:
+        - frontend/nextjs/**/*
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# =============================================================================
+# STAGE 3: TEST
+# =============================================================================
+
+# Unit Tests - Spring
+test-spring-unit:
+  stage: test
+  image: maven:3.9-eclipse-temurin-21
+  needs:
+    - job: build-spring
+      optional: true
+  script:
+    - cd services/spring-api
+    - mvn test -B
+  artifacts:
+    when: always
+    reports:
+      junit: services/spring-api/target/surefire-reports/*.xml
+    paths:
+      - services/spring-api/target/site/jacoco/
+  coverage: '/Total.*?([0-9]{1,3})%/'
+  rules:
+    - changes:
+        - services/spring-api/**/*
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Unit Tests - FastAPI
+test-fastapi-unit:
+  stage: test
+  image: python:3.12-slim
+  needs:
+    - job: build-fastapi
+      optional: true
+  script:
+    - cd services/fastapi
+    - pip install --cache-dir=.pip-cache -r requirements.txt -r requirements-dev.txt
+    - pytest tests/unit --junitxml=report.xml --cov=app --cov-report=xml
+  artifacts:
+    when: always
+    reports:
+      junit: services/fastapi/report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: services/fastapi/coverage.xml
+  coverage: '/TOTAL.*\s+(\d+%)/'
+  rules:
+    - changes:
+        - services/fastapi/**/*
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Unit Tests - Next.js
+test-nextjs-unit:
+  stage: test
+  image: node:20-alpine
+  needs:
+    - job: build-nextjs
+      optional: true
+  script:
+    - cd frontend/nextjs
+    - npm ci --cache .npm
+    - npm run test -- --coverage --watchAll=false
+  artifacts:
+    when: always
+    reports:
+      junit: frontend/nextjs/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: frontend/nextjs/coverage/cobertura-coverage.xml
+  rules:
+    - changes:
+        - frontend/nextjs/**/*
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Integration Tests (runs on stage and main only)
+test-integration:
+  stage: test
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  needs:
+    - job: build-spring
+      optional: true
+    - job: build-fastapi
+      optional: true
+    - job: build-nextjs
+      optional: true
+  script:
+    - docker compose -f docker-compose.test.yml up -d
+    - sleep 30  # Wait for services to be ready
+    - docker compose -f docker-compose.test.yml exec -T test-runner npm run test:integration
+  after_script:
+    - docker compose -f docker-compose.test.yml down -v
+  artifacts:
+    when: always
+    reports:
+      junit: integration-results/*.xml
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+    - if: $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "stage"
+
+# =============================================================================
+# STAGE 4: SECURITY SCANNING (GitLab Built-in)
+# =============================================================================
+
+# Include GitLab's security scanning templates
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Secret-Detection.gitlab-ci.yml
+  - template: Security/Dependency-Scanning.gitlab-ci.yml
+  - template: Security/DAST.gitlab-ci.yml
+
+# Override SAST to add custom configuration
+sast:
+  stage: scan
+  variables:
+    SAST_EXCLUDED_PATHS: "spec, test, tests, tmp, node_modules, vendor"
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Override Secret Detection
+secret_detection:
+  stage: scan
+  variables:
+    SECRET_DETECTION_EXCLUDED_PATHS: "tests/"
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# Override Dependency Scanning
+dependency_scanning:
+  stage: scan
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# DAST requires a running application - only on stage
+dast:
+  stage: scan
+  needs:
+    - job: deploy-staging
+      optional: true
+  variables:
+    DAST_WEBSITE: $STAGE_URL
+    DAST_FULL_SCAN_ENABLED: "true"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "stage"
+
+# Custom security summary job
+security-summary:
+  stage: scan
+  image: alpine:latest
+  needs:
+    - job: sast
+      artifacts: true
+      optional: true
+    - job: secret_detection
+      artifacts: true
+      optional: true
+    - job: dependency_scanning
+      artifacts: true
+      optional: true
+  script:
+    - echo "=== Security Scan Summary ==="
+    - echo "SAST, Secret Detection, and Dependency Scanning completed."
+    - echo "Review findings in Security Dashboard."
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "stage"
+
+# =============================================================================
+# STAGE 5: DEPLOY TO STAGING (Auto)
+# =============================================================================
+
+# Build and push Docker images
+build-docker-images:
+  stage: deploy-stage
+  needs:
+    - job: build-spring
+      optional: true
+    - job: build-fastapi
+      optional: true
+    - job: build-nextjs
+      optional: true
+    - job: test-spring-unit
+      optional: true
+    - job: test-fastapi-unit
+      optional: true
+    - job: test-nextjs-unit
+      optional: true
+    - job: security-summary
+      optional: true
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    # Build and tag images
+    - docker build -t $SPRING_IMAGE:$CI_COMMIT_SHA -t $SPRING_IMAGE:stage services/spring-api/
+    - docker build -t $FASTAPI_IMAGE:$CI_COMMIT_SHA -t $FASTAPI_IMAGE:stage services/fastapi/
+    - docker build -t $NEXTJS_IMAGE:$CI_COMMIT_SHA -t $NEXTJS_IMAGE:stage frontend/nextjs/
+    # Push to registry
+    - docker push $SPRING_IMAGE:$CI_COMMIT_SHA
+    - docker push $SPRING_IMAGE:stage
+    - docker push $FASTAPI_IMAGE:$CI_COMMIT_SHA
+    - docker push $FASTAPI_IMAGE:stage
+    - docker push $NEXTJS_IMAGE:$CI_COMMIT_SHA
+    - docker push $NEXTJS_IMAGE:stage
+  rules:
+    - if: $CI_COMMIT_BRANCH == "stage"
+
+# Deploy to Staging Environment (Auto)
+deploy-staging:
+  stage: deploy-stage
+  image: bitnami/kubectl:latest
+  needs:
+    - build-docker-images
+  environment:
+    name: staging
+    url: $STAGE_URL
+  script:
+    - kubectl config use-context $KUBE_CONTEXT_STAGE
+    - kubectl set image deployment/spring-api spring-api=$SPRING_IMAGE:$CI_COMMIT_SHA -n staging
+    - kubectl set image deployment/fastapi-service fastapi=$FASTAPI_IMAGE:$CI_COMMIT_SHA -n staging
+    - kubectl set image deployment/nextjs-app nextjs=$NEXTJS_IMAGE:$CI_COMMIT_SHA -n staging
+    - kubectl rollout status deployment/spring-api -n staging --timeout=300s
+    - kubectl rollout status deployment/fastapi-service -n staging --timeout=300s
+    - kubectl rollout status deployment/nextjs-app -n staging --timeout=300s
+  rules:
+    - if: $CI_COMMIT_BRANCH == "stage"
+
+# =============================================================================
+# STAGE 6: RELEASE (Main Branch Only)
+# =============================================================================
+
+# Semantic Release - Creates tags and release notes automatically
+create-release:
+  stage: release
+  image: node:20-alpine
+  needs:
+    - job: test-integration
+      optional: true
+    - job: security-summary
+      optional: true
+  variables:
+    GITLAB_TOKEN: $RELEASE_TOKEN
+    GIT_AUTHOR_NAME: "Release Bot"
+    GIT_AUTHOR_EMAIL: "release-bot@yourcompany.com"
+    GIT_COMMITTER_NAME: "Release Bot"
+    GIT_COMMITTER_EMAIL: "release-bot@yourcompany.com"
+  before_script:
+    - apk add --no-cache git
+    - npm install -g semantic-release @semantic-release/changelog @semantic-release/git @semantic-release/gitlab
+  script:
+    - |
+      cat > .releaserc.json << 'EOF'
+      {
+        "branches": ["main"],
+        "plugins": [
+          ["@semantic-release/commit-analyzer", {
+            "preset": "conventionalcommits",
+            "releaseRules": [
+              {"type": "feat", "release": "minor"},
+              {"type": "fix", "release": "patch"},
+              {"type": "perf", "release": "patch"},
+              {"type": "revert", "release": "patch"},
+              {"breaking": true, "release": "major"}
+            ]
+          }],
+          ["@semantic-release/release-notes-generator", {
+            "preset": "conventionalcommits",
+            "presetConfig": {
+              "types": [
+                {"type": "feat", "section": "Features"},
+                {"type": "fix", "section": "Bug Fixes"},
+                {"type": "perf", "section": "Performance"},
+                {"type": "revert", "section": "Reverts"},
+                {"type": "docs", "section": "Documentation"},
+                {"type": "refactor", "section": "Code Refactoring"},
+                {"type": "build", "section": "Build System"}
+              ]
+            }
+          }],
+          ["@semantic-release/changelog", {
+            "changelogFile": "CHANGELOG.md"
+          }],
+          "@semantic-release/gitlab"
+        ]
+      }
+      EOF
+    - npx semantic-release
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+# =============================================================================
+# STAGE 7: DEPLOY TO PRODUCTION (Manual)
+# =============================================================================
+
+# Build production images with release tag
+build-production-images:
+  stage: deploy-prod
+  needs:
+    - create-release
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    # Get latest tag
+    - LATEST_TAG=$(git describe --tags --abbrev=0)
+    # Build and tag images with version
+    - docker build -t $SPRING_IMAGE:$LATEST_TAG -t $SPRING_IMAGE:latest services/spring-api/
+    - docker build -t $FASTAPI_IMAGE:$LATEST_TAG -t $FASTAPI_IMAGE:latest services/fastapi/
+    - docker build -t $NEXTJS_IMAGE:$LATEST_TAG -t $NEXTJS_IMAGE:latest frontend/nextjs/
+    # Push to registry
+    - docker push $SPRING_IMAGE:$LATEST_TAG
+    - docker push $SPRING_IMAGE:latest
+    - docker push $FASTAPI_IMAGE:$LATEST_TAG
+    - docker push $FASTAPI_IMAGE:latest
+    - docker push $NEXTJS_IMAGE:$LATEST_TAG
+    - docker push $NEXTJS_IMAGE:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  when: manual
+
+# Deploy to Production Environment (Manual Trigger)
+deploy-production:
+  stage: deploy-prod
+  image: bitnami/kubectl:latest
+  needs:
+    - build-production-images
+  environment:
+    name: production
+    url: $PROD_URL
+  script:
+    - LATEST_TAG=$(git describe --tags --abbrev=0)
+    - echo "Deploying version $LATEST_TAG to production"
+    - kubectl config use-context $KUBE_CONTEXT_PROD
+    - kubectl set image deployment/spring-api spring-api=$SPRING_IMAGE:$LATEST_TAG -n production
+    - kubectl set image deployment/fastapi-service fastapi=$FASTAPI_IMAGE:$LATEST_TAG -n production
+    - kubectl set image deployment/nextjs-app nextjs=$NEXTJS_IMAGE:$LATEST_TAG -n production
+    - kubectl rollout status deployment/spring-api -n production --timeout=300s
+    - kubectl rollout status deployment/fastapi-service -n production --timeout=300s
+    - kubectl rollout status deployment/nextjs-app -n production --timeout=300s
+    - echo "Production deployment complete!"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  when: manual
